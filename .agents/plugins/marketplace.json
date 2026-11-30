@@ -1,0 +1,20 @@
+{
+  "name": "research-workflow-local",
+  "interface": {
+    "displayName": "科研工作流（本地）"
+  },
+  "plugins": [
+    {
+      "name": "research-orchestrator",
+      "source": {
+        "source": "local",
+        "path": "./plugins/research-orchestrator"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

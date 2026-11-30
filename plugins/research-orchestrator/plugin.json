@@ -1,0 +1,20 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "research-orchestrator",
+  "version": "1.1.0",
+  "description": "在 Codex 主对话中安排科研阶段、调度独立执行对话并验收阶段产物。",
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "interface": {
+        "displayName": "科研调度台",
+        "shortDescription": "一个主对话调度执行对话，汇总并交付科研阶段产物",
+        "longDescription": "主对话制定方案、按轮下发任务并验收，执行对话使用所选模型完成任务。主对话只回收本轮最终答复，并在阶段完成后交付文件。",
+        "category": "Productivity",
+        "defaultPrompt": [
+          "用 $research-orchestrator:research-orchestrator 开始一个科研阶段，使用我指定的执行对话自动推进，验收后在当前对话交付成果。"
+        ]
+      }
+    }
+  }
+}

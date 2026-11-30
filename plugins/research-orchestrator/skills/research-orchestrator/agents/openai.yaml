@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研调度台"
+  short_description: "从主对话调度独立执行对话，回收最终答复并交付阶段产物"
+  default_prompt: "使用 $research-orchestrator:research-orchestrator 调度我指定的执行对话，按阶段验收并交付科研产物。"
