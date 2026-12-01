@@ -26,6 +26,18 @@ python -X utf8 '<随包脚本绝对路径>' arm '<检查点绝对路径>'
 
 看到 `state: armed` 后保存状态文件的路径，继续正常调度。助手是一个本轮结束时会退出的本地后台进程。它在主对话被额度中断时仍可读取本轮状态，在确认正常额度恢复后通过 Codex 队列发送一次续跑提示。主对话暂停、阶段结束或设置关闭时，更新 `stageStatus` 为 `paused`、`blocked` 或 `completed`，或将 `enabled` 设为 `false`。用户恢复并保持开启时，用新 UUID 重新启动助手。
 
+## 启动失败
+
+在当前 Codex 对话的本机终端做只读检查：
+
+```powershell
+python -X utf8 '<随包脚本绝对路径>' probe --current-thread
+```
+
+检查输出的 `queueResumeAvailable`、`transport`、`currentTurnVisible` 和 `readError`。如有必要，在 `probe` 或 `arm` 之前加 `--codex-bin '<确认与当前桌面宿主对应的 Codex CLI 绝对路径>'`，避免使用 PATH 上另一版本。CLI 必须提供 `codex queue --help` 中的 `--resume`。Codex CLI 0.148.0 未提供 `codex queue`。
+
+助手优先用 `codex app-server proxy` 连接当前已运行的本地后端。连接失败时才读取独立 app-server。若仍报告 SQLite code 14，保留原始文件路径、错误码和当前 CLI 版本。可在同一 Windows 用户的普通 PowerShell 中运行不带 `--current-thread` 的 `probe`，判断问题是否也发生在 Codex 终端之外。核对两边使用的 `CODEX_HOME`、`CODEX_SQLITE_HOME` 和状态目录的可访问性。保持原状态库及检查点，从同一主对话继续复核。续跑助手不可用时仍可正常派工，只要桌面对话接口可用。
+
 ## 执行对话先撞到额度时
 
 过滤器返回 `worker_quota`，或派工工具明确返回账号额度耗尽时，用 `get_usage_limits` 确认当前宿主额度。优先读 `rateLimitsByLimitId.codex`，后备为 `rateLimits`。若两个已耗尽的窗口都有刷新时间，报告较晚的一项。按用户时区显示 Unix 时间戳，跨午夜时带日期。

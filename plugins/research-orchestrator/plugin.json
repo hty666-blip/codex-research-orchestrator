@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "research-orchestrator",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "在 Codex 主对话中安排科研阶段、调度独立执行对话并验收阶段产物。",
   "extensions": {
     "com.openai": {

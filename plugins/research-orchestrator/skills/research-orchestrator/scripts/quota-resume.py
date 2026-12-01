@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -17,38 +18,72 @@ from pathlib import Path
 IDENTIFIER = re.compile(r"[a-zA-Z0-9-]{8,80}")
 THREAD_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.I)
 POLL_SECONDS = 45
+CLIENT_VERSION = "1.1.1"
 
 
 class CodexReadError(RuntimeError):
-    pass
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+def safe_diagnostic(value, limit=400):
+    value = re.sub(r"\x1b\[[0-9;]*m", "", str(value))
+    value = re.sub(r"(?i)(\bbearer\s+|\b(?:access[_-]?token|api[_-]?key)\s*[:=]\s*)[^\s,;]+",
+                   r"\1[redacted]", value)
+    value = re.sub(r"\b(?:sk-|gh[pousr]_|eyJ)[a-zA-Z0-9_.-]{16,}", "[redacted]", value)
+    return " ".join(value.split())[:limit]
 
 
 class CodexReader:
-    """Short-lived read-only JSON-RPC client for the local Codex process."""
+    """Prefer a running app-server and fall back to a short-lived reader."""
 
     def __init__(self, codex):
         self.codex = codex
 
     def __enter__(self):
-        self.process = subprocess.Popen(
-            [self.codex, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        self.responses = queue.Queue()
-        self.request_id = 0
-        threading.Thread(target=self.collect, daemon=True).start()
+        failures = []
+        for transport, arguments in (("proxy", ["proxy"]), ("stdio", [])):
+            try:
+                self.connect(arguments)
+            except (CodexReadError, OSError) as error:
+                failures.append(f"{transport}: {error}")
+                continue
+            self.transport = transport
+            return self
+        raise CodexReadError("Could not connect to Codex app-server. " + " | ".join(failures))
+
+    def connect(self, arguments):
+        self.diagnostics = tempfile.TemporaryFile()
+        self.process = None
         try:
+            self.process = subprocess.Popen(
+                [self.codex, "app-server", *arguments], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=self.diagnostics, text=True, encoding="utf-8", errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self.responses = queue.Queue()
+            self.request_id = 0
+            threading.Thread(target=self.collect, args=(self.process.stdout, self.responses),
+                             daemon=True).start()
             self.request("initialize", {
-                "clientInfo": {"name": "research_orchestrator", "version": "1.1.0"},
+                "clientInfo": {"name": "research_orchestrator", "version": CLIENT_VERSION},
             })
             self.write({"method": "initialized"})
-        except Exception:
-            self.__exit__()
-            raise
-        return self
+        except (CodexReadError, OSError) as error:
+            self.stop_process()
+            tail = self.diagnostic_tail()
+            self.diagnostics.close()
+            detail = f" ({tail})" if tail else ""
+            raise CodexReadError(safe_diagnostic(error) + detail) from error
 
     def __exit__(self, *_):
+        self.stop_process()
+        self.diagnostics.close()
+
+    def stop_process(self):
+        if not self.process:
+            return
         if self.process.poll() is None:
             self.process.terminate()
             try:
@@ -59,15 +94,25 @@ class CodexReader:
         self.process.stdin.close()
         self.process.stdout.close()
 
-    def collect(self):
-        for line in self.process.stdout:
+    def diagnostic_tail(self):
+        end = self.diagnostics.seek(0, os.SEEK_END)
+        self.diagnostics.seek(max(0, end - 4096), os.SEEK_SET)
+        lines = self.diagnostics.read().decode("utf-8", "replace").strip().splitlines()
+        details = [line for line in lines if re.search(
+            r"sqlite|database|migration|locked|denied|access|app-server|connection|sock", line, re.I,
+        )]
+        return safe_diagnostic(" | ".join(details[-3:] or lines[-2:]))
+
+    @staticmethod
+    def collect(stdout, responses):
+        for line in stdout:
             try:
                 message = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(message, dict) and "id" in message:
-                self.responses.put(message)
-        self.responses.put(None)
+            if isinstance(message, dict) and "id" in message and ("result" in message or "error" in message):
+                responses.put(message)
+        responses.put(None)
 
     def write(self, message):
         self.process.stdin.write(json.dumps(message) + "\n")
@@ -83,15 +128,33 @@ class CodexReader:
             response = self.responses.get(timeout=15)
         except queue.Empty as error:
             raise CodexReadError(f"{method}: timeout") from error
-        if not response or response.get("id") != self.request_id or "result" not in response:
+        if not response or response.get("id") != self.request_id:
             raise CodexReadError(f"{method}: response unavailable")
+        if "error" in response:
+            error = response["error"]
+            code = error.get("code")
+            raise CodexReadError(f"{method} [{code}]: {safe_diagnostic(error.get('message', ''))}", code)
+        if not isinstance(response.get("result"), dict):
+            raise CodexReadError(f"{method}: unexpected result")
         return response["result"]
 
     def latest_turn(self, thread_id):
-        data = self.request("thread/turns/list", {
-            "threadId": thread_id, "limit": 1, "itemsView": "notLoaded",
-        }).get("data")
-        return data[0] if data else {}
+        try:
+            data = self.request("thread/turns/list", {
+                "threadId": thread_id, "limit": 1, "itemsView": "notLoaded",
+            }).get("data")
+            return data[0] if data else {}
+        except CodexReadError as error:
+            unsupported = error.code in {-32600, -32602} and re.search(
+                r"unknown variant|unsupported|not supported", str(error), re.I,
+            )
+            if error.code != -32601 and not unsupported:
+                raise
+            thread = self.request("thread/read", {"threadId": thread_id, "includeTurns": True}).get("thread") or {}
+            if thread.get("id") != thread_id:
+                return {}
+            turns = thread.get("turns") or []
+            return {key: turns[-1].get(key) for key in ("id", "status", "error", "completedAt")} if turns else {}
 
 
 def quota_state(usage):
@@ -188,6 +251,19 @@ def queue_resume(codex, thread_id, stage_id, arm_id):
     return "queued"
 
 
+def supports_queue_resume(codex):
+    try:
+        result = subprocess.run(
+            [codex, "queue", "--help"], capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and all(
+        option in result.stdout for option in ("--resume", "--thread", "--message")
+    )
+
+
 def watch(codex, path, thread_id, stage_id, arm_id, controller_turn_id, account):
     status_path = path.with_name(f"{path.stem}.{arm_id}.quota.json")
     claim_path = path.with_name(f"{path.stem}.{arm_id}.quota-claim")
@@ -231,10 +307,13 @@ def watch(codex, path, thread_id, stage_id, arm_id, controller_turn_id, account)
                 status = ("waiting_quota", next_reset) if state == "quota" else ("watching", None)
         except FileNotFoundError:
             return
-        except (CodexReadError, OSError, ValueError):
-            status = ("waiting_for_codex", next_reset)
+        except (CodexReadError, OSError, ValueError) as error:
+            status = ("waiting_for_codex", next_reset, safe_diagnostic(error, limit=1000))
         if status != last_status:
-            write_status(status_path, status[0], resetsAt=status[1])
+            fields = {"resetsAt": status[1]}
+            if len(status) > 2:
+                fields["detail"] = status[2]
+            write_status(status_path, status[0], **fields)
             last_status = status
         wait_seconds = POLL_SECONDS
         if next_reset is not None and next_reset > time.time():
@@ -255,6 +334,9 @@ def arm(codex, path):
         raise CodexReadError("This stage has no matching auto-resume authorization")
     if not path.is_absolute():
         raise CodexReadError("Pass the absolute checkpoint path")
+    if not supports_queue_resume(codex):
+        raise CodexReadError("The selected Codex CLI lacks 'codex queue --resume'. "
+                             "Update it or use --codex-bin with a compatible executable.")
 
     with CodexReader(codex) as reader:
         turn = reader.latest_turn(thread_id)
@@ -263,7 +345,7 @@ def arm(codex, path):
     if not controller_turn_id or turn.get("completedAt") is not None or turn.get("status") in {"completed", "failed"}:
         raise CodexReadError("The current turn is not yet visible as an ongoing turn")
 
-    args = [sys.executable, str(Path(__file__).resolve()), "watch", str(path), thread_id,
+    args = [sys.executable, str(Path(__file__).resolve()), "--codex-bin", codex, "watch", str(path), thread_id,
             stage_id, arm_id, controller_turn_id, account]
     options = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if os.name == "nt":
@@ -287,15 +369,16 @@ def arm(codex, path):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--codex-bin", help="Use the specified Codex CLI executable instead of PATH.")
     commands = parser.add_subparsers(dest="action", required=True)
-    commands.add_parser("probe")
+    commands.add_parser("probe").add_argument("--current-thread", action="store_true")
     commands.add_parser("arm").add_argument("checkpoint", type=Path)
     background = commands.add_parser("watch", help=argparse.SUPPRESS)
     background.add_argument("checkpoint", type=Path)
     for argument in ("thread_id", "stage_id", "arm_id", "turn_id", "account"):
         background.add_argument(argument)
     args = parser.parse_args()
-    codex = shutil.which("codex")
+    codex = shutil.which(args.codex_bin or "codex")
     if not codex:
         parser.exit(1, "Codex CLI is unavailable.\n")
     try:
@@ -304,11 +387,24 @@ def main():
         elif args.action == "arm":
             print(json.dumps(arm(codex, args.checkpoint)))
         else:
-            with CodexReader(codex) as reader:
-                usage = reader.request("account/rateLimits/read")
-            account_digest(usage)
-            available, resets_at = quota_state(usage)
-            print(json.dumps({"ordinaryUsageAllowed": available, "blockingResetAt": resets_at}))
+            result = {"queueResumeAvailable": supports_queue_resume(codex)}
+            try:
+                with CodexReader(codex) as reader:
+                    result["transport"] = reader.transport
+                    usage = reader.request("account/rateLimits/read")
+                    account_digest(usage)
+                    available, resets_at = quota_state(usage)
+                    result.update(ordinaryUsageAllowed=available, blockingResetAt=resets_at)
+                    if args.current_thread:
+                        thread_id = os.environ.get("CODEX_THREAD_ID", "")
+                        if not THREAD_ID.fullmatch(thread_id):
+                            raise CodexReadError("CODEX_THREAD_ID is unavailable in this shell")
+                        result["currentTurnVisible"] = bool(reader.latest_turn(thread_id).get("id"))
+            except (CodexReadError, OSError, ValueError) as error:
+                result["readError"] = safe_diagnostic(error, limit=1000)
+            print(json.dumps(result))
+            if "readError" in result or not result["queueResumeAvailable"]:
+                raise SystemExit(1)
     except (CodexReadError, OSError, ValueError) as error:
         parser.exit(1, f"{error}\n")
 

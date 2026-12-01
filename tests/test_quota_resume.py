@@ -1,6 +1,7 @@
 import importlib.util
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -121,6 +122,63 @@ class QuotaResumeTests(unittest.TestCase):
             self.assertEqual(resume.queue_resume("codex", THREAD, STAGE, ARM), "queued_for_desktop")
             launch.return_value.stdout = "No acknowledgement"
             self.assertEqual(resume.queue_resume("codex", THREAD, STAGE, ARM), "delivery_unknown")
+
+    def test_prefers_a_running_server_and_falls_back_to_stdio_if_unavailable(self):
+        reader = resume.CodexReader("codex")
+        with patch.object(reader, "connect") as connect, patch.object(reader, "stop_process"):
+            connect.side_effect = [resume.CodexReadError("no socket"), None]
+            self.assertIs(reader.__enter__(), reader)
+            self.assertEqual(reader.transport, "stdio")
+            self.assertEqual([call.args[0] for call in connect.call_args_list], [["proxy"], []])
+
+        with patch.object(reader, "connect") as connect:
+            self.assertIs(reader.__enter__(), reader)
+            self.assertEqual(reader.transport, "proxy")
+            connect.assert_called_once_with(["proxy"])
+
+    def test_reports_sqlite_startup_error_and_suppresses_credentials(self):
+        popen = subprocess.Popen
+
+        def fail_to_start(args, **kwargs):
+            line = ("Error: cannot connect to app-server socket" if args[-1] == "proxy" else
+                    "Error: SQLite (code: 14) unable to open database file; access_token=private-value")
+            script = f"import sys; sys.stderr.write({line!r}); sys.exit(1)"
+            return popen([sys.executable, "-c", script], **kwargs)
+
+        with patch.object(resume.subprocess, "Popen", side_effect=fail_to_start):
+            with self.assertRaises(resume.CodexReadError) as caught:
+                with resume.CodexReader("codex"):
+                    self.fail("an inaccessible database cannot initialize")
+        detail = str(caught.exception)
+        self.assertIn("proxy:", detail)
+        self.assertIn("SQLite (code: 14) unable to open database file", detail)
+        self.assertIn("access_token=[redacted]", detail)
+        self.assertNotIn("private-value", detail)
+
+    def test_only_unsupported_history_calls_try_legacy_thread_read(self):
+        reader = resume.CodexReader("codex")
+        legacy = {"thread": {"id": THREAD, "turns": [
+            {"id": TURN, "status": "completed", "items": ["unrelated transcript"]},
+        ]}}
+        with patch.object(reader, "request", side_effect=[
+            resume.CodexReadError("Unknown method", -32601), legacy,
+        ]) as rpc:
+            turn = reader.latest_turn(THREAD)
+            self.assertEqual(turn["id"], TURN)
+            self.assertNotIn("items", turn)
+            self.assertEqual(rpc.call_args.args, ("thread/read", {"threadId": THREAD, "includeTurns": True}))
+
+        with patch.object(reader, "request", side_effect=resume.CodexReadError("denied", -32000)) as rpc:
+            with self.assertRaises(resume.CodexReadError):
+                reader.latest_turn(THREAD)
+            self.assertEqual(rpc.call_count, 1)
+
+    def test_old_cli_cannot_arm_the_watcher(self):
+        with patch.object(resume.subprocess, "run") as process:
+            process.return_value = subprocess.CompletedProcess([], 2, "", "unrecognized subcommand 'queue'")
+            self.assertFalse(resume.supports_queue_resume("codex"))
+            process.return_value = subprocess.CompletedProcess([], 0, "--resume --thread --message", "")
+            self.assertTrue(resume.supports_queue_resume("codex"))
 
 
 if __name__ == "__main__":

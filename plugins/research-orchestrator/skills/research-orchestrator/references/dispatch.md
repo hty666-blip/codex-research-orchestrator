@@ -12,7 +12,9 @@
 
 ## 派工
 
-发现当前真实可用的 `list_threads`、`create_thread`、`send_message_to_thread`、`wait_threads` 等工具，使用工具返回的真实线程标识和当前工具参数。已明确绑定的对话使用 `send_message_to_thread`。新建时用用户要求的项目，按工具要求先查 `list_projects`，并以首轮提示词调用 `create_thread`。如目标使用独立工作目录，明确传入双方可访问的授权绝对路径。新建只返回 `clientThreadId` 时，等对应初始化完成，再使用正式 `threadId` 和 `hostId`。
+发现当前真实可用的 `list_threads`、`create_thread`、`send_message_to_thread`、`wait_threads` 等工具，使用工具返回的真实线程标识和当前工具参数。已绑定或用户直接提供正式线程 ID 时，用其身份等待和发送，跳过列表查找。通过名称绑定时才用 `list_threads`。
+
+仅在用户明确要求新建执行对话时，按 [执行对话初始化](worker-setup.md) 选择桌面端目标及处理返回值。工作区无需平台项目时，可以走本机无项目入口，同时用绝对路径传递授权文件范围。用户指定的项目或工作树使用对应的原生项目目标。保存每个失败步骤的实际调用和诊断。
 
 对现存执行对话，先调用下文过滤器并省略 `ticket`，拿到基线。只有 `ready` 时派工，记录工具返回的 `turnId` 为 `baselineTurnId` 和返回的 `cursor`。已有其他任务时保持该对话的运行，等待空闲或向用户报告冲突。调用发送工具时提取明确的当前派工 `turnId`（如有）。对话 ID 用于定位线程，轮次 ID 用于匹配本轮，两者各自独立。
 

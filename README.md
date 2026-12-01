@@ -9,7 +9,7 @@ codex plugin marketplace add hty666-blip/codex-research-orchestrator
 codex plugin add research-orchestrator@research-workflow-local
 ```
 
-使用支持跨对话工具和 Code Mode 的 Codex 桌面端。Windows 上的额度自动续跑还需要 Python 3.9 或更新版本。安装后新开 Codex 桌面对话。如果技能入口尚未刷新，重开桌面应用。
+使用支持跨对话工具和 Code Mode 的 Codex 桌面端。Windows 上的额度自动续跑还需要 Python 3.9 或更新版本，以及支持 `codex queue --resume` 的 Codex CLI。安装后新开 Codex 桌面对话。如果技能入口尚未刷新，重开桌面应用。
 
 ## 开始使用
 
@@ -40,6 +40,11 @@ codex plugin add research-orchestrator@research-workflow-local
 你核对平均数和极差后，在主对话交付最终文件，然后结束本阶段。
 ```
 
+## 排查连接问题
+
+- 项目列表返回 `-32000` 时，如果仅需本机独立执行对话且能访问同一批文件，可以尝试无项目入口。要求指定项目或工作树时，先恢复项目接口。参见 [执行对话初始化](plugins/research-orchestrator/skills/research-orchestrator/references/worker-setup.md)。
+- 续跑助手启动失败时，用只读的 `probe --current-thread` 区分 CLI 不支持入队、后端连接失败和当前对话不可见。给开发者提供错误信息前可遮掉本机路径和 ID。参见 [额度恢复协议](plugins/research-orchestrator/skills/research-orchestrator/references/quota-resume.md)。
+
 ## 本地开发
 
 如需从本地源码安装，在仓库根目录执行：
@@ -54,7 +59,7 @@ codex plugin list --marketplace research-workflow-local
 
 ```powershell
 python -X utf8 -B -m unittest discover -s tests -v
-node --test tests/wait-worker.test.cjs
+node --test
 ```
 
 执行对话会出现在 Codex 侧栏。账户配额、工作区访问和工具批准由 Codex 宿主管理。默认使用本地的工作区及原有 Codex 登录。
